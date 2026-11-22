@@ -148,10 +148,11 @@ def generate_device_key():
 
 class Device(models.Model):
     vehicle = models.ForeignKey(Vehicle, on_delete=models.CASCADE, related_name="devices")
+    name = models.CharField(max_length=100, blank=True)
     device_key_hash = models.CharField(max_length=64, unique=True)
     is_active = models.BooleanField(default=True)
     last_seen = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
-        return f"Device for {self.vehicle.registration_number}"
+        return self.name or f"Device for {self.vehicle.registration_number}"

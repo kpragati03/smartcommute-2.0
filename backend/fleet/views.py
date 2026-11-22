@@ -1,11 +1,13 @@
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from core.audit import log_audit
+from core.models import Membership, User
 from core.permissions import user_org_ids, is_org_admin
 from .models import Route, Stop, Vehicle, Driver, Schedule, Trip, Device, hash_device_key, generate_device_key
 from .serializers import (RouteSerializer, StopSerializer, VehicleSerializer, DriverSerializer,
@@ -29,24 +31,58 @@ class OrgScopedViewSet(viewsets.ModelViewSet):
             return Response({"detail": "org_admin role required for writes"}, status=403)
         return None
 
-    def create(self, request, *args, **kwargs):
-        org_id = request.data.get("organisation")
+    def _resolve_org_id(self, request):
+        raw_org = request.data.get("organisation")
+        if raw_org is not None and raw_org != "":
+            try:
+                return int(raw_org), None
+            except (TypeError, ValueError):
+                return None, Response({"detail": "Invalid organisation"}, status=400)
         # For route-linked resources, org comes from the route
-        if org_id is None and request.data.get("route"):
+        if request.data.get("route"):
             try:
-                org_id = Route.objects.get(pk=request.data["route"]).organisation_id
+                return Route.objects.get(pk=request.data["route"]).organisation_id, None
             except Route.DoesNotExist:
-                return Response({"detail": "Route not found"}, status=400)
-        if org_id is None and request.data.get("vehicle"):
+                return None, Response({"detail": "Route not found"}, status=400)
+        if request.data.get("vehicle"):
             try:
-                org_id = Vehicle.objects.get(pk=request.data["vehicle"]).organisation_id
+                return Vehicle.objects.get(pk=request.data["vehicle"]).organisation_id, None
             except Vehicle.DoesNotExist:
-                return Response({"detail": "Vehicle not found"}, status=400)
-        if org_id is not None:
-            err = self._check_write(int(org_id))
-            if err:
-                return err
-        return super().create(request, *args, **kwargs)
+                return None, Response({"detail": "Vehicle not found"}, status=400)
+        membership = request.user.memberships.filter(role="org_admin").first()
+        if membership is not None:
+            return membership.organisation_id, None
+        return None, None
+
+    def _authorize_create(self, request):
+        org_id, err = self._resolve_org_id(request)
+        if err is not None:
+            return None, err
+        if org_id is None:
+            if not is_org_admin(request.user):
+                return None, Response({"detail": "org_admin role required for writes"}, status=403)
+            return None, Response({"detail": "organisation is required"}, status=400)
+        err = self._check_write(org_id)
+        if err is not None:
+            return None, err
+        self._resolved_org_id = org_id
+        return org_id, None
+
+    def _create_with_org(self, request, org_id):
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        if self.org_field == "organisation" and not data.get("organisation"):
+            data["organisation"] = org_id
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def create(self, request, *args, **kwargs):
+        org_id, err = self._authorize_create(request)
+        if err is not None:
+            return err
+        return self._create_with_org(request, org_id)
 
     def update(self, request, *args, **kwargs):
         obj = self.get_object()
@@ -96,16 +132,17 @@ class VehicleViewSet(OrgScopedViewSet):
     org_field = "organisation"
 
     def create(self, request, *args, **kwargs):
+        org_id, err = self._authorize_create(request)
+        if err is not None:
+            return err
         # SaaS plan limit check (wave-1: enforced when subscription exists)
-        org_id = request.data.get("organisation")
-        if org_id:
-            from saas.models import Subscription
-            sub = Subscription.objects.filter(organisation_id=org_id).select_related("plan").first()
-            if sub and Vehicle.objects.filter(organisation_id=org_id).count() >= sub.plan.max_vehicles:
-                return Response(
-                    {"detail": f"Plan limit reached: max {sub.plan.max_vehicles} vehicles. Upgrade your plan."},
-                    status=400)
-        return super().create(request, *args, **kwargs)
+        from saas.models import Subscription
+        sub = Subscription.objects.filter(organisation_id=org_id).select_related("plan").first()
+        if sub and Vehicle.objects.filter(organisation_id=org_id).count() >= sub.plan.max_vehicles:
+            return Response(
+                {"detail": f"Plan limit reached: max {sub.plan.max_vehicles} vehicles. Upgrade your plan."},
+                status=400)
+        return self._create_with_org(request, org_id)
 
     def perform_create(self, serializer):
         vehicle = serializer.save()
@@ -123,9 +160,50 @@ class VehicleViewSet(OrgScopedViewSet):
 
 
 class DriverViewSet(OrgScopedViewSet):
-    queryset = Driver.objects.all()
+    queryset = Driver.objects.select_related("user", "organisation").all()
     serializer_class = DriverSerializer
     org_field = "organisation"
+
+    def create(self, request, *args, **kwargs):
+        org_id, err = self._authorize_create(request)
+        if err is not None:
+            return err
+        user_id = request.data.get("user")
+        if user_id is not None and user_id != "":
+            user = User.objects.filter(pk=user_id).first()
+            if user is None:
+                return Response({"detail": "User not found"}, status=400)
+        else:
+            email = (request.data.get("user_email") or request.data.get("email") or "").strip().lower()
+            if not email:
+                return Response({"detail": "user_email is required"}, status=400)
+            user = User.objects.filter(email__iexact=email).first()
+            if user is None:
+                return Response(
+                    {"detail": f"No registered user found with email '{email}'. Ask them to register first."},
+                    status=400,
+                )
+        if Driver.objects.filter(user=user, organisation_id=org_id).exists():
+            return Response({"detail": "This user is already a driver in this organisation."}, status=400)
+
+        driver_status = request.data.get("status") or "active"
+        if driver_status not in dict(Driver.STATUS_CHOICES):
+            return Response({"detail": f"status must be one of {list(dict(Driver.STATUS_CHOICES))}"}, status=400)
+
+        driver = Driver.objects.create(
+            user=user,
+            organisation_id=org_id,
+            license_number=(request.data.get("license_number") or "").strip(),
+            phone=(request.data.get("phone") or "").strip(),
+            status=driver_status,
+        )
+        membership, created = Membership.objects.get_or_create(
+            user=user, organisation_id=org_id, defaults={"role": "driver"}
+        )
+        if not created and membership.role == "commuter":
+            membership.role = "driver"
+            membership.save(update_fields=["role"])
+        return Response(DriverSerializer(driver).data, status=status.HTTP_201_CREATED)
 
 
 class ScheduleViewSet(OrgScopedViewSet):
@@ -135,15 +213,31 @@ class ScheduleViewSet(OrgScopedViewSet):
 
 
 class TripViewSet(OrgScopedViewSet):
-    queryset = Trip.objects.select_related("route", "vehicle", "driver").all()
+    queryset = Trip.objects.select_related("route", "vehicle", "driver", "driver__user").all()
     serializer_class = TripSerializer
     org_field = "route__organisation"
+
+    def create(self, request, *args, **kwargs):
+        org_id, err = self._authorize_create(request)
+        if err is not None:
+            return err
+        vehicle_id = request.data.get("vehicle")
+        if vehicle_id:
+            vehicle = Vehicle.objects.filter(pk=vehicle_id).first()
+            if vehicle is None or vehicle.organisation_id != org_id:
+                return Response({"detail": "Vehicle does not belong to this route's organisation."}, status=400)
+        driver_id = request.data.get("driver")
+        if driver_id:
+            driver = Driver.objects.filter(pk=driver_id).first()
+            if driver is None or driver.organisation_id != org_id:
+                return Response({"detail": "Driver does not belong to this route's organisation."}, status=400)
+        return self._create_with_org(request, org_id)
 
 
 class DeviceViewSet(viewsets.ModelViewSet):
     queryset = Device.objects.select_related("vehicle").all()
     serializer_class = DeviceSerializer
-    http_method_names = ["get", "post", "delete"]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -163,13 +257,37 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if not is_org_admin(request.user, vehicle.organisation_id):
             return Response({"detail": "org_admin role required"}, status=403)
         raw_key = generate_device_key()
-        device = Device.objects.create(vehicle=vehicle, device_key_hash=hash_device_key(raw_key))
+        name = (request.data.get("name") or "").strip()
+        device = Device.objects.create(
+            vehicle=vehicle, name=name, device_key_hash=hash_device_key(raw_key)
+        )
         log_audit(actor=request.user, organisation=vehicle.organisation,
                   action="device_created", object_type="Device", object_id=device.id,
                   detail=f"Device created for vehicle {vehicle.registration_number}")
         data = DeviceSerializer(device).data
         data["device_key"] = raw_key  # returned ONCE
         return Response(data, status=201)
+
+    def update(self, request, *args, **kwargs):
+        device = self.get_object()
+        if not is_org_admin(request.user, device.vehicle.organisation_id):
+            return Response({"detail": "org_admin role required"}, status=403)
+        return super().update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        device = self.get_object()
+        if not is_org_admin(request.user, device.vehicle.organisation_id):
+            return Response({"detail": "org_admin role required"}, status=403)
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"])
+    def deactivate(self, request, pk=None):
+        device = self.get_object()
+        if not is_org_admin(request.user, device.vehicle.organisation_id):
+            return Response({"detail": "org_admin role required"}, status=403)
+        device.is_active = False
+        device.save(update_fields=["is_active"])
+        return Response(DeviceSerializer(device).data)
 
 
 class TelemetryView(APIView):
@@ -241,6 +359,9 @@ def _trip_payload(trip):
         "trip": TripSerializer(trip).data,
         "stops": stops,
         "vehicle_distance_covered_km": trip.vehicle.distance_covered_km,
+        "distance_covered_km": trip.vehicle.distance_covered_km,
+        "total_distance_km": trip.route.total_distance_km,
+        "vehicle_capacity": trip.vehicle.capacity,
         "passengers_onboard": trip.vehicle.passengers_onboard,
     }
 
