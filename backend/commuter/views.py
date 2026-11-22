@@ -1,6 +1,7 @@
 import io
 from datetime import timedelta
 
+from django.db.models import Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -126,7 +127,7 @@ class PassApplicationListView(APIView):
     def get(self, request):
         if not is_org_admin(request.user):
             return Response({"detail": "org_admin only"}, status=403)
-        qs = PassApplication.objects.all()
+        qs = PassApplication.objects.select_related("user").all()
         org_ids = user_org_ids(request.user)
         if org_ids is not None:
             qs = qs.filter(organisation__in=org_ids)
@@ -248,12 +249,12 @@ class ComplaintView(APIView):
 
     def get(self, request):
         if is_org_admin(request.user):
-            qs = Complaint.objects.all()
+            qs = Complaint.objects.select_related("user").all()
             org_ids = user_org_ids(request.user)
             if org_ids is not None:
                 qs = qs.filter(organisation__in=org_ids)
         else:
-            qs = Complaint.objects.filter(user=request.user)
+            qs = Complaint.objects.select_related("user").filter(user=request.user)
         return Response(ComplaintSerializer(qs.order_by("-created_at"), many=True).data)
 
     def post(self, request):
@@ -262,12 +263,13 @@ class ComplaintView(APIView):
             return Response({"detail": f"category must be one of {list(dict(Complaint.CATEGORY_CHOICES))}"}, status=400)
         complaint = Complaint.objects.create(
             user=request.user, organisation=_org_of_user(request.user),
-            category=category, description=request.data.get("description", ""))
+            category=category, subject=(request.data.get("subject") or "").strip(),
+            description=request.data.get("description", ""))
         return Response(ComplaintSerializer(complaint).data, status=201)
 
 
 class ComplaintDetailView(APIView):
-    """PATCH /complaints/{id}/ {status} — org_admin updates status (Wave 2).
+    """PATCH /complaints/{id}/ {status, resolution_note} — org_admin updates status/note (Wave 2).
 
     Notifies the reporter when the status actually changes.
     """
@@ -283,20 +285,34 @@ class ComplaintDetailView(APIView):
             return Response({"detail": "org_admin only"}, status=403)
         if org_id is None and not is_org_admin(request.user):
             return Response({"detail": "org_admin only"}, status=403)
-        new_status = request.data.get("status")
-        if new_status not in dict(Complaint.STATUS_CHOICES):
-            return Response(
-                {"detail": f"status must be one of {list(dict(Complaint.STATUS_CHOICES))}"}, status=400
-            )
+
+        update_fields = []
         old_status = complaint.status
-        complaint.status = new_status
-        complaint.save(update_fields=["status"])
-        if new_status != old_status:
+        if "status" in request.data:
+            new_status = request.data.get("status")
+            if new_status not in dict(Complaint.STATUS_CHOICES):
+                return Response(
+                    {"detail": f"status must be one of {list(dict(Complaint.STATUS_CHOICES))}"}, status=400
+                )
+            complaint.status = new_status
+            update_fields.append("status")
+
+        if "resolution_note" in request.data:
+            complaint.resolution_note = (request.data.get("resolution_note") or "").strip()
+            update_fields.append("resolution_note")
+
+        if not update_fields:
+            return Response({"detail": "status or resolution_note is required"}, status=400)
+
+        complaint.save(update_fields=update_fields)
+        if complaint.status != old_status:
             try:
                 from notifications.services import notify
 
+                note_suffix = f" Note: {complaint.resolution_note}" if complaint.resolution_note else ""
                 notify(complaint.user, "complaint", "Complaint update",
-                       f"Your complaint ({complaint.category}) is now {new_status.replace('_', ' ')}.")
+                       f"Your complaint ({complaint.category}) is now "
+                       f"{complaint.status.replace('_', ' ')}.{note_suffix}")
             except Exception:
                 pass
         return Response(ComplaintSerializer(complaint).data)
@@ -308,10 +324,13 @@ class FeedbackView(APIView):
     def get(self, request):
         if not is_org_admin(request.user):
             return Response({"detail": "org_admin only"}, status=403)
-        qs = Feedback.objects.all()
+        qs = Feedback.objects.select_related("user", "vehicle").all()
         org_ids = user_org_ids(request.user)
         if org_ids is not None:
-            qs = qs.filter(vehicle__organisation__in=org_ids)
+            qs = qs.filter(
+                Q(vehicle__organisation__in=org_ids)
+                | Q(vehicle__isnull=True, user__memberships__organisation__in=org_ids)
+            ).distinct()
         return Response(FeedbackSerializer(qs.order_by("-created_at"), many=True).data)
 
     def post(self, request):
@@ -332,12 +351,12 @@ class IncidentView(APIView):
 
     def get(self, request):
         if is_org_admin(request.user):
-            qs = Incident.objects.all()
+            qs = Incident.objects.select_related("reporter", "vehicle").all()
             org_ids = user_org_ids(request.user)
             if org_ids is not None:
                 qs = qs.filter(organisation__in=org_ids)
         else:
-            qs = Incident.objects.filter(reporter=request.user)
+            qs = Incident.objects.select_related("reporter", "vehicle").filter(reporter=request.user)
         return Response(IncidentSerializer(qs.order_by("-created_at"), many=True).data)
 
     def post(self, request):

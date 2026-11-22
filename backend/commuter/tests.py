@@ -129,3 +129,69 @@ class ReverseJourneyTests(APITestCase):
         options = plan_journey_bidirectional(self.c1.id, self.a1.id, [self.org.id])
         self.assertTrue(len(options) >= 1)
         self.assertEqual(options[0]["transfers"], 0)
+
+
+class AdminSupportAndPassFieldsTests(APITestCase):
+    def setUp(self):
+        self.org = Organisation.objects.create(name="Support Org")
+        self.admin = User.objects.create_user(email="sadmin@test.com", password="Password@1", full_name="Admin User")
+        Membership.objects.create(user=self.admin, organisation=self.org, role="org_admin")
+        self.commuter = User.objects.create_user(email="scomm@test.com", password="Password@1", full_name="Rider One")
+        Membership.objects.create(user=self.commuter, organisation=self.org, role="commuter")
+        self.vehicle = Vehicle.objects.create(organisation=self.org, registration_number="SUP-001", capacity=40)
+
+    def _auth(self, user):
+        r = self.client.post("/api/v1/auth/login/", {"email": user.email, "password": "Password@1"}, format="json")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {r.data['access']}")
+
+    def test_complaint_subject_and_resolution_note(self):
+        self._auth(self.commuter)
+        r = self.client.post("/api/v1/complaints/", {
+            "category": "lost_found", "subject": "Left umbrella", "description": "Seat 4",
+        }, format="json")
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.data["subject"], "Left umbrella")
+        cid = r.data["id"]
+
+        self._auth(self.admin)
+        lst = self.client.get("/api/v1/complaints/")
+        self.assertEqual(lst.status_code, 200)
+        self.assertEqual(lst.data[0]["reporter_name"], "Rider One")
+        self.assertEqual(lst.data[0]["reporter_email"], "scomm@test.com")
+
+        patch = self.client.patch(f"/api/v1/complaints/{cid}/", {
+            "status": "resolved", "resolution_note": "Collected at office",
+        }, format="json")
+        self.assertEqual(patch.status_code, 200)
+        self.assertEqual(patch.data["status"], "resolved")
+        self.assertEqual(patch.data["resolution_note"], "Collected at office")
+
+    def test_feedback_includes_general_and_vehicle_registration(self):
+        self._auth(self.commuter)
+        self.client.post("/api/v1/feedback/", {"rating": 5, "comment": "Great service"}, format="json")
+        self.client.post("/api/v1/feedback/", {"vehicle": self.vehicle.id, "rating": 4, "comment": "Clean"}, format="json")
+
+        self._auth(self.admin)
+        r = self.client.get("/api/v1/feedback/")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.data), 2)
+        regs = {item["vehicle_registration"] for item in r.data}
+        self.assertEqual(regs, {None, "SUP-001"})
+
+    def test_pass_applications_and_incidents_include_display_names(self):
+        self._auth(self.commuter)
+        self.client.post("/api/v1/passes/apply/", {"reason": "Daily commute"}, format="json")
+        self.client.post("/api/v1/incidents/", {
+            "type": "safety", "vehicle": self.vehicle.id, "description": "Door rattle",
+        }, format="json")
+
+        self._auth(self.admin)
+        pa = self.client.get("/api/v1/passes/applications/")
+        self.assertEqual(pa.status_code, 200)
+        self.assertEqual(pa.data[0]["applicant_name"], "Rider One")
+        self.assertEqual(pa.data[0]["applicant_email"], "scomm@test.com")
+
+        inc = self.client.get("/api/v1/incidents/")
+        self.assertEqual(inc.status_code, 200)
+        self.assertEqual(inc.data[0]["reporter_name"], "Rider One")
+        self.assertEqual(inc.data[0]["vehicle_registration"], "SUP-001")
