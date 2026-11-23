@@ -21,11 +21,21 @@ const TABS = [
 ]
 
 export default function AdminConsole() {
-  const { isPlatformAdmin } = useAuth()
+  const { user, isPlatformAdmin } = useAuth()
   const [tab, setTab] = useState('overview')
   const [toast, setToast] = useState('')
   const say = (m) => { setToast(m); setTimeout(() => setToast(''), 3400) }
   const tabs = TABS.filter(([id]) => id !== 'organisations' || isPlatformAdmin)
+  const myOrgId = useMemo(
+    () => (user?.memberships || []).find(m => m.role === 'org_admin')?.organisation_id ?? null,
+    [user],
+  )
+  const [orgs, setOrgs] = useState([])
+  useEffect(() => {
+    if (!isPlatformAdmin || myOrgId) return
+    api.get('/organisations/').then(r => setOrgs(listOf(r.data))).catch(() => {})
+  }, [isPlatformAdmin, myOrgId])
+  const orgProps = { myOrgId, orgs, isPlatformAdmin }
 
   return (
     <main className="max-w-7xl mx-auto px-4 py-6 grid gap-5">
@@ -40,18 +50,33 @@ export default function AdminConsole() {
         ))}
       </nav>
       {tab === 'overview' && <Overview say={say} />}
-      {tab === 'fleet' && <Fleet say={say} />}
-      {tab === 'routes' && <RoutesStops say={say} />}
+      {tab === 'fleet' && <Fleet say={say} {...orgProps} />}
+      {tab === 'routes' && <RoutesStops say={say} {...orgProps} />}
       {tab === 'trips' && <TripsSchedules say={say} />}
-      {tab === 'drivers' && <Drivers say={say} />}
+      {tab === 'drivers' && <Drivers say={say} {...orgProps} />}
       {tab === 'passes' && <PassApplications say={say} />}
       {tab === 'complaints' && <ComplaintsInbox say={say} />}
       {tab === 'incidents' && <IncidentsList say={say} />}
-      {tab === 'subscription' && <Subscription say={say} />}
+      {tab === 'subscription' && <Subscription say={say} myOrgId={myOrgId} isPlatformAdmin={isPlatformAdmin} />}
       {tab === 'organisations' && isPlatformAdmin && <Organisations say={say} />}
       <Toast toast={toast} />
     </main>
   )
+}
+
+async function getAll(path) {
+  const first = (await api.get(path)).data
+  if (Array.isArray(first)) return first
+  const items = [...(first?.results || [])]
+  let next = first?.next
+  let guard = 0
+  while (next && guard < 10) {
+    guard += 1
+    const page = (await api.get(next)).data
+    items.push(...(page?.results || []))
+    next = page?.next
+  }
+  return items
 }
 
 function useLoad(loader, deps = []) {
@@ -68,11 +93,7 @@ function useLoad(loader, deps = []) {
   return { data, err, loading, reload, setData }
 }
 
-function LoadingOrError({ loading, err, reload, children }) {
-  if (loading) return <div className="grid gap-4"><Skeleton className="h-32" /><Skeleton className="h-48" /></div>
-  if (err) return <ErrorBox message={err} onRetry={reload} />
-  return children
-}
+const loadingSkeleton = <div className="grid gap-4"><Skeleton className="h-32" /><Skeleton className="h-48" /></div>
 
 /* ---------------- Overview ---------------- */
 function Overview({ say }) {
@@ -210,13 +231,14 @@ function Overview({ say }) {
 }
 
 /* ---------------- Fleet & devices ---------------- */
-function Fleet({ say }) {
+function Fleet({ say, myOrgId, orgs }) {
+  const needOrgPick = !myOrgId && orgs.length > 0
   const { data, err, loading, reload } = useLoad(async () => {
-    const [v, d] = await Promise.allSettled([api.get('/vehicles/'), api.get('/devices/')])
+    const [v, d] = await Promise.allSettled([getAll('/vehicles/'), getAll('/devices/')])
     if (v.status === 'rejected') throw v.reason
-    return { vehicles: listOf(v.value.data), devices: d.status === 'fulfilled' ? listOf(d.value.data) : null, devErr: d.status === 'rejected' ? errMsg(d.reason) : '' }
+    return { vehicles: v.value, devices: d.status === 'fulfilled' ? d.value : null, devErr: d.status === 'rejected' ? errMsg(d.reason) : '' }
   })
-  const [vehForm, setVehForm] = useState(null) // {id?, registration_number, capacity, status}
+  const [vehForm, setVehForm] = useState(null) // {id?, organisation?, registration_number, capacity, status}
   const [devForm, setDevForm] = useState(null) // {vehicle, name}
   const [rawKey, setRawKey] = useState('')
   const [formErr, setFormErr] = useState('')
@@ -227,9 +249,16 @@ function Fleet({ say }) {
     if (!vehForm.registration_number.trim()) { setFormErr('Registration number is required.'); return }
     const cap = parseInt(vehForm.capacity, 10)
     if (!cap || cap < 1 || cap > 300) { setFormErr('Capacity must be between 1 and 300.'); return }
+    const orgId = myOrgId || (vehForm.organisation ? Number(vehForm.organisation) : null)
+    if (!vehForm.id && needOrgPick && !orgId) { setFormErr('Pick an organisation for this vehicle.'); return }
     setBusy(true); setFormErr('')
     try {
-      const body = { registration_number: vehForm.registration_number.trim().toUpperCase(), capacity: cap, status: vehForm.status }
+      const body = {
+        registration_number: vehForm.registration_number.trim().toUpperCase(),
+        capacity: cap,
+        status: vehForm.status,
+        ...(orgId ? { organisation: orgId } : {}),
+      }
       if (vehForm.id) await api.patch(`/vehicles/${vehForm.id}/`, body)
       else await api.post('/vehicles/', body)
       setVehForm(null); say(vehForm.id ? 'Vehicle updated ✓' : 'Vehicle added ✓'); reload()
@@ -259,13 +288,16 @@ function Fleet({ say }) {
     catch { say('Copy failed — select the key text and copy manually.') }
   }
 
+  if (loading || !data) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
+    <>
       <div className="grid gap-5">
         <Card className="overflow-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
             <SectionTitle>🚌 Vehicles ({data?.vehicles.length ?? 0})</SectionTitle>
-            <Button onClick={() => { setFormErr(''); setVehForm({ registration_number: '', capacity: '40', status: 'active' }) }}>+ Add vehicle</Button>
+            <Button onClick={() => { setFormErr(''); setVehForm({ organisation: orgs[0]?.id ? String(orgs[0].id) : '', registration_number: '', capacity: '40', status: 'active' }) }}>+ Add vehicle</Button>
           </div>
           {data?.vehicles.length === 0
             ? <EmptyState title="No vehicles yet" hint="Add your first vehicle, then create a device for it so it can report live positions." />
@@ -323,6 +355,12 @@ function Fleet({ say }) {
       {vehForm && (
         <Modal title={vehForm.id ? 'Edit vehicle' : 'Add vehicle'} onClose={() => setVehForm(null)}>
           <form onSubmit={saveVehicle} className="grid gap-3">
+            {!vehForm.id && needOrgPick && (
+              <Select label="Organisation" required value={vehForm.organisation || ''} onChange={e => setVehForm({ ...vehForm, organisation: e.target.value })}>
+                <option value="">Choose organisation…</option>
+                {orgs.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+              </Select>
+            )}
             <Input label="Registration number" required value={vehForm.registration_number} onChange={e => setVehForm({ ...vehForm, registration_number: e.target.value })} placeholder="e.g. PB-10-AX-101" />
             <Input label="Capacity (seats)" type="number" min="1" max="300" required value={vehForm.capacity} onChange={e => setVehForm({ ...vehForm, capacity: e.target.value })} />
             <Select label="Status" value={vehForm.status} onChange={e => setVehForm({ ...vehForm, status: e.target.value })}>
@@ -347,7 +385,7 @@ function Fleet({ say }) {
           </form>
         </Modal>
       )}
-    </LoadingOrError>
+    </>
   )
 }
 
@@ -366,8 +404,9 @@ function parsePolyline(text) {
   return pts
 }
 
-function RoutesStops({ say }) {
-  const { data: routes, err, loading, reload } = useLoad(async () => listOf((await api.get('/routes/')).data))
+function RoutesStops({ say, myOrgId, orgs }) {
+  const needOrgPick = !myOrgId && orgs.length > 0
+  const { data: routes, err, loading, reload } = useLoad(async () => getAll('/routes/'))
   const [routeForm, setRouteForm] = useState(null)
   const [stopsFor, setStopsFor] = useState(null) // route object
   const [stops, setStops] = useState([])
@@ -377,7 +416,7 @@ function RoutesStops({ say }) {
   const [busy, setBusy] = useState(false)
 
   const loadStops = useCallback(async (routeId) => {
-    try { const r = await api.get(`/stops/?route=${routeId}`); setStops(listOf(r.data).sort((a, b) => (a.order || 0) - (b.order || 0))); setStopsErr('') }
+    try { const list = await getAll(`/stops/?route=${routeId}`); setStops(list.sort((a, b) => (a.order || 0) - (b.order || 0))); setStopsErr('') }
     catch (e) { setStopsErr(errMsg(e)) }
   }, [])
 
@@ -390,9 +429,19 @@ function RoutesStops({ say }) {
     const dist = Number(routeForm.total_distance_km)
     if (!routeForm.name.trim() || !routeForm.start_point.trim() || !routeForm.end_point.trim()) { setFormErr('Name, start point and end point are required.'); return }
     if (!dist || dist <= 0) { setFormErr('Total distance must be a positive number of km.'); return }
+    const orgId = myOrgId || (routeForm.organisation ? Number(routeForm.organisation) : null)
+    if (!routeForm.id && needOrgPick && !orgId) { setFormErr('Pick an organisation for this route.'); return }
     setBusy(true); setFormErr('')
     try {
-      const body = { name: routeForm.name.trim(), start_point: routeForm.start_point.trim(), end_point: routeForm.end_point.trim(), total_distance_km: dist, polyline, is_active: routeForm.is_active }
+      const body = {
+        name: routeForm.name.trim(),
+        start_point: routeForm.start_point.trim(),
+        end_point: routeForm.end_point.trim(),
+        total_distance_km: dist,
+        polyline,
+        is_active: routeForm.is_active,
+        ...(orgId ? { organisation: orgId } : {}),
+      }
       if (routeForm.id) await api.patch(`/routes/${routeForm.id}/`, body)
       else await api.post('/routes/', body)
       setRouteForm(null); say(routeForm.id ? 'Route updated ✓' : 'Route created ✓'); reload()
@@ -422,19 +471,23 @@ function RoutesStops({ say }) {
     catch (ex) { say(errMsg(ex)) }
   }
 
+  if (loading) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+  const routeList = routes || []
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
+    <>
       <div className="grid gap-5">
         <Card className="overflow-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <SectionTitle>🗺 Routes ({routes?.length ?? 0})</SectionTitle>
-            <Button onClick={() => { setFormErr(''); setRouteForm({ name: '', start_point: '', end_point: '', total_distance_km: '', polylineText: '', is_active: true }) }}>+ New route</Button>
+            <SectionTitle>🗺 Routes ({routeList.length})</SectionTitle>
+            <Button onClick={() => { setFormErr(''); setRouteForm({ organisation: orgs[0]?.id ? String(orgs[0].id) : '', name: '', start_point: '', end_point: '', total_distance_km: '', polylineText: '', is_active: true }) }}>+ New route</Button>
           </div>
-          {routes?.length === 0
+          {routeList.length === 0
             ? <EmptyState title="No routes yet" hint="Create a route, then add its stops in order so ETAs and journey planning work." />
             : <table className={tableCls}>
               <thead><tr><th className={thCls}>Name</th><th className={thCls}>From → To</th><th className={thCls}>Distance</th><th className={thCls}>Polyline pts</th><th className={thCls}>Active</th><th className={thCls}>Actions</th></tr></thead>
-              <tbody>{routes.map(r => (
+              <tbody>{routeList.map(r => (
                 <tr key={r.id} className={trCls}>
                   <td className={`${tdCls} font-bold`}>{r.name}</td>
                   <td className={tdCls}>{r.start_point} → {r.end_point}</td>
@@ -482,6 +535,12 @@ function RoutesStops({ say }) {
       {routeForm && (
         <Modal wide title={routeForm.id ? 'Edit route' : 'New route'} onClose={() => setRouteForm(null)}>
           <form onSubmit={saveRoute} className="grid gap-3">
+            {!routeForm.id && needOrgPick && (
+              <Select label="Organisation" required value={routeForm.organisation || ''} onChange={e => setRouteForm({ ...routeForm, organisation: e.target.value })}>
+                <option value="">Choose organisation…</option>
+                {orgs.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+              </Select>
+            )}
             <div className="grid sm:grid-cols-2 gap-3">
               <Input label="Route name" required value={routeForm.name} onChange={e => setRouteForm({ ...routeForm, name: e.target.value })} placeholder="e.g. Route 1 — Campus to City Centre" />
               <Input label="Total distance (km)" type="number" step="0.1" min="0" required value={routeForm.total_distance_km} onChange={e => setRouteForm({ ...routeForm, total_distance_km: e.target.value })} />
@@ -513,7 +572,7 @@ function RoutesStops({ say }) {
           </form>
         </Modal>
       )}
-    </LoadingOrError>
+    </>
   )
 }
 
@@ -522,14 +581,14 @@ const DAY_LABELS = [['1', 'Mon'], ['2', 'Tue'], ['3', 'Wed'], ['4', 'Thu'], ['5'
 
 function TripsSchedules({ say }) {
   const { data, err, loading, reload } = useLoad(async () => {
-    const [t, s, r, v, d] = await Promise.allSettled([api.get('/trips/'), api.get('/schedules/'), api.get('/routes/'), api.get('/vehicles/'), api.get('/drivers/')])
+    const [t, s, r, v, d] = await Promise.allSettled([getAll('/trips/'), getAll('/schedules/'), getAll('/routes/'), getAll('/vehicles/'), getAll('/drivers/')])
     if (t.status === 'rejected') throw t.reason
     return {
-      trips: listOf(t.value.data),
-      schedules: s.status === 'fulfilled' ? listOf(s.value.data) : [],
-      routes: r.status === 'fulfilled' ? listOf(r.value.data) : [],
-      vehicles: v.status === 'fulfilled' ? listOf(v.value.data) : [],
-      drivers: d.status === 'fulfilled' ? listOf(d.value.data) : [],
+      trips: t.value,
+      schedules: s.status === 'fulfilled' ? s.value : [],
+      routes: r.status === 'fulfilled' ? r.value : [],
+      vehicles: v.status === 'fulfilled' ? v.value : [],
+      drivers: d.status === 'fulfilled' ? d.value : [],
     }
   })
   const [tripForm, setTripForm] = useState(null)
@@ -563,12 +622,15 @@ function TripsSchedules({ say }) {
 
   const dayNames = (csv) => String(csv || '').split(',').map(x => DAY_LABELS.find(([v]) => v === x.trim())?.[1] || x).join(' · ')
 
+  if (loading || !data) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
+    <>
       <div className="grid gap-5">
         <Card className="overflow-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <SectionTitle>🚌 Trips ({data?.trips.length ?? 0})</SectionTitle>
+            <SectionTitle>🚌 Trips ({data.trips.length})</SectionTitle>
             <Button onClick={() => { setFormErr(''); setTripForm({ route: '', vehicle: '', driver: '', scheduled_start: '' }) }}>+ Schedule trip</Button>
           </div>
           {data?.trips.length === 0
@@ -648,13 +710,14 @@ function TripsSchedules({ say }) {
           </form>
         </Modal>
       )}
-    </LoadingOrError>
+    </>
   )
 }
 
 /* ---------------- Drivers ---------------- */
-function Drivers({ say }) {
-  const { data: drivers, err, loading, reload } = useLoad(async () => listOf((await api.get('/drivers/')).data))
+function Drivers({ say, myOrgId, orgs }) {
+  const needOrgPick = !myOrgId && orgs.length > 0
+  const { data: drivers, err, loading, reload } = useLoad(async () => getAll('/drivers/'))
   const [form, setForm] = useState(null)
   const [formErr, setFormErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -662,27 +725,39 @@ function Drivers({ say }) {
   const save = async (e) => {
     e.preventDefault()
     if (!form.email.trim() || !form.license_number.trim() || !form.phone.trim()) { setFormErr('User email, licence number and phone are all required.'); return }
+    const orgId = myOrgId || (form.organisation ? Number(form.organisation) : null)
+    if (needOrgPick && !orgId) { setFormErr('Pick an organisation for this driver.'); return }
     setBusy(true); setFormErr('')
     try {
       // Contract: POST /drivers/ links an existing user. Send the email under the
       // keys backends commonly accept; the server resolves it to the user account.
-      await api.post('/drivers/', { user_email: form.email.trim(), email: form.email.trim(), license_number: form.license_number.trim(), phone: form.phone.trim() })
+      await api.post('/drivers/', {
+        user_email: form.email.trim(),
+        email: form.email.trim(),
+        license_number: form.license_number.trim(),
+        phone: form.phone.trim(),
+        ...(orgId ? { organisation: orgId } : {}),
+      })
       setForm(null); say('Driver added ✓ — they can now sign in to the driver portal.'); reload()
     } catch (ex) { setFormErr(errMsg(ex)) } finally { setBusy(false) }
   }
 
+  if (loading) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+  const driverList = drivers || []
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
+    <>
       <Card className="overflow-auto">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <SectionTitle sub="Drivers are existing user accounts linked by email — ask the driver to register first, then link them here.">🧑‍✈️ Drivers ({drivers?.length ?? 0})</SectionTitle>
-          <Button onClick={() => { setFormErr(''); setForm({ email: '', license_number: '', phone: '' }) }}>+ Add driver</Button>
+          <SectionTitle sub="Drivers are existing user accounts linked by email — ask the driver to register first, then link them here.">🧑‍✈️ Drivers ({driverList.length})</SectionTitle>
+          <Button onClick={() => { setFormErr(''); setForm({ organisation: orgs[0]?.id ? String(orgs[0].id) : '', email: '', license_number: '', phone: '' }) }}>+ Add driver</Button>
         </div>
-        {drivers?.length === 0
+        {driverList.length === 0
           ? <EmptyState title="No drivers yet" hint="Link a registered user by email to give them the driver portal." />
           : <table className={tableCls}>
             <thead><tr><th className={thCls}>Driver</th><th className={thCls}>Licence</th><th className={thCls}>Phone</th><th className={thCls}>Status</th></tr></thead>
-            <tbody>{drivers.map(d => (
+            <tbody>{driverList.map(d => (
               <tr key={d.id} className={trCls}>
                 <td className={`${tdCls} font-bold`}>{d.full_name || d.user_name || d.user_email || d.email || `User #${d.user}`}</td>
                 <td className={tdCls}>{d.license_number || '—'}</td>
@@ -694,6 +769,12 @@ function Drivers({ say }) {
       {form && (
         <Modal title="Add driver" onClose={() => setForm(null)}>
           <form onSubmit={save} className="grid gap-3">
+            {needOrgPick && (
+              <Select label="Organisation" required value={form.organisation || ''} onChange={e => setForm({ ...form, organisation: e.target.value })}>
+                <option value="">Choose organisation…</option>
+                {orgs.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+              </Select>
+            )}
             <Input label="Driver's account email" type="email" required value={form.email} onChange={e => setForm({ ...form, email: e.target.value })} placeholder="driver@example.com" />
             <Input label="Licence number" required value={form.license_number} onChange={e => setForm({ ...form, license_number: e.target.value })} />
             <Input label="Phone" required value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} autoComplete="tel" />
@@ -702,7 +783,7 @@ function Drivers({ say }) {
           </form>
         </Modal>
       )}
-    </LoadingOrError>
+    </>
   )
 }
 
@@ -740,21 +821,22 @@ function PassApplications({ say }) {
     </div>
   )
 
+  if (loading) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
-      <div className="grid gap-5">
+    <div className="grid gap-5">
+      <Card>
+        <SectionTitle sub="Approving issues a transport pass with a QR token the commuter sees instantly.">🎫 Pending applications ({pending.length})</SectionTitle>
+        {pending.length === 0 ? <EmptyState title="Inbox zero" hint="New pass applications from commuters land here for review." /> : <div className="grid gap-3">{pending.map(row)}</div>}
+      </Card>
+      {decided.length > 0 && (
         <Card>
-          <SectionTitle sub="Approving issues a transport pass with a QR token the commuter sees instantly.">🎫 Pending applications ({pending.length})</SectionTitle>
-          {pending.length === 0 ? <EmptyState title="Inbox zero" hint="New pass applications from commuters land here for review." /> : <div className="grid gap-3">{pending.map(row)}</div>}
+          <SectionTitle>Decided ({decided.length})</SectionTitle>
+          <div className="grid gap-3">{decided.map(row)}</div>
         </Card>
-        {decided.length > 0 && (
-          <Card>
-            <SectionTitle>Decided ({decided.length})</SectionTitle>
-            <div className="grid gap-3">{decided.map(row)}</div>
-          </Card>
-        )}
-      </div>
-    </LoadingOrError>
+      )}
+    </div>
   )
 }
 
@@ -778,11 +860,14 @@ function ComplaintsInbox({ say }) {
     } catch (ex) { setFormErr(errMsg(ex)) } finally { setBusy(false) }
   }
 
+  if (loading || !data) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
+    <>
       <div className="grid gap-5">
         <Card>
-          <SectionTitle sub="Update status and leave a resolution note — the commuter sees both.">📨 Complaints inbox ({data?.complaints.length ?? 0})</SectionTitle>
+          <SectionTitle sub="Update status and leave a resolution note — the commuter sees both.">📨 Complaints inbox ({data.complaints.length})</SectionTitle>
           {data?.complaints.length === 0
             ? <EmptyState title="No complaints" hint="Commuter complaints (including lost & found) appear here." />
             : <div className="grid gap-3">{data.complaints.map(c => (
@@ -831,57 +916,58 @@ function ComplaintsInbox({ say }) {
           </form>
         </Modal>
       )}
-    </LoadingOrError>
+    </>
   )
 }
 
 /* ---------------- Incidents ---------------- */
 function IncidentsList({ say }) {
   const { data: incidents, err, loading, reload } = useLoad(async () => listOf((await api.get('/incidents/')).data))
+  if (loading) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+  const list = incidents || []
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
-      <Card>
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <SectionTitle sub="Breakdowns, safety reports and other incidents from drivers and commuters.">🚨 Incidents ({incidents?.length ?? 0})</SectionTitle>
-          <Button variant="white" onClick={() => { reload(); say('Incidents refreshed') }}>↻ Refresh</Button>
-        </div>
-        {incidents?.length === 0
-          ? <EmptyState title="No incidents reported" hint="Driver breakdowns and commuter incident reports land here." />
-          : <div className="grid gap-3">{incidents.map(i => (
-            <div key={i.id} className="border-[2.5px] border-ink rounded-2xl bg-blush/10 p-4 grid gap-1.5">
-              <div className="flex flex-wrap items-center gap-2 justify-between">
-                <p className="font-display font-black capitalize">{String(i.type || 'incident').replace(/_/g, ' ')}</p>
-                <StatusBadge status={i.status || 'open'} />
-              </div>
-              <p className="text-xs font-bold text-ink/60">
-                {i.vehicle_registration || (i.vehicle ? `Vehicle #${i.vehicle}` : 'No vehicle')} · reported by {i.reporter_name || i.user_name || i.reporter_email || '—'} · {fmtDateTime(i.created_at)}
-              </p>
-              {i.description && <p className="text-sm font-medium text-ink/80">{i.description}</p>}
-            </div>))}
-          </div>}
-      </Card>
-    </LoadingOrError>
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <SectionTitle sub="Breakdowns, safety reports and other incidents from drivers and commuters.">🚨 Incidents ({list.length})</SectionTitle>
+        <Button variant="white" onClick={() => { reload(); say('Incidents refreshed') }}>↻ Refresh</Button>
+      </div>
+      {list.length === 0
+        ? <EmptyState title="No incidents reported" hint="Driver breakdowns and commuter incident reports land here." />
+        : <div className="grid gap-3">{list.map(i => (
+          <div key={i.id} className="border-[2.5px] border-ink rounded-2xl bg-blush/10 p-4 grid gap-1.5">
+            <div className="flex flex-wrap items-center gap-2 justify-between">
+              <p className="font-display font-black capitalize">{String(i.type || 'incident').replace(/_/g, ' ')}</p>
+              <StatusBadge status={i.status || 'open'} />
+            </div>
+            <p className="text-xs font-bold text-ink/60">
+              {i.vehicle_registration || (i.vehicle ? `Vehicle #${i.vehicle}` : 'No vehicle')} · reported by {i.reporter_name || i.user_name || i.reporter_email || '—'} · {fmtDateTime(i.created_at)}
+            </p>
+            {i.description && <p className="text-sm font-medium text-ink/80">{i.description}</p>}
+          </div>))}
+        </div>}
+    </Card>
   )
 }
 
 /* ---------------- Subscription ---------------- */
-function Subscription({ say }) {
+function Subscription({ say, myOrgId, isPlatformAdmin }) {
+  const noOrgPlatformAdmin = !myOrgId && isPlatformAdmin
   const { data, err, loading, reload } = useLoad(async () => {
-    const [sub, plans] = await Promise.allSettled([api.get('/subscription/'), api.get('/plans/')])
+    const [sub, plans, inv] = await Promise.allSettled([
+      noOrgPlatformAdmin ? Promise.resolve({ data: null }) : api.get('/subscription/'),
+      api.get('/plans/'),
+      noOrgPlatformAdmin ? Promise.resolve({ data: null }) : api.get('/subscription/invoices/'),
+    ])
     if (plans.status === 'rejected' && sub.status === 'rejected') throw plans.reason
-    // Invoices: the contract defines no invoices endpoint. Try the obvious
-    // candidates once and only show the section if the server actually has one.
-    let invoices = null
-    for (const path of ['/subscription/invoices/', '/invoices/']) {
-      try { const r = await api.get(path); invoices = listOf(r.data); break } catch { /* not available */ }
-    }
+    const sub404 = sub.status === 'rejected' && sub.reason?.response?.status === 404
     return {
       sub: sub.status === 'fulfilled' ? sub.value.data : null,
-      subErr: sub.status === 'rejected' ? errMsg(sub.reason) : '',
+      subErr: sub.status === 'rejected' && !sub404 ? errMsg(sub.reason) : '',
       plans: plans.status === 'fulfilled' ? listOf(plans.value.data) : [],
-      invoices,
+      invoices: inv.status === 'fulfilled' && inv.value.data != null ? listOf(inv.value.data) : null,
     }
-  })
+  }, [noOrgPlatformAdmin])
   const [busyId, setBusyId] = useState(null)
 
   const upgrade = async (plan) => {
@@ -893,23 +979,26 @@ function Subscription({ say }) {
     } catch (e) { say(errMsg(e)) } finally { setBusyId(null) }
   }
 
+  if (loading || !data) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+
   const currentPlanId = data?.sub?.plan_id ?? data?.sub?.plan?.id ?? data?.sub?.plan
   const currentPlan = (data?.plans || []).find(p => p.id === currentPlanId) || data?.sub?.plan || null
 
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
-      <div className="grid gap-5">
+    <div className="grid gap-5">
         <Card>
           <SectionTitle>💳 Current subscription</SectionTitle>
           {data?.subErr && <FormError message={data.subErr} />}
+          {noOrgPlatformAdmin && <EmptyState title="Platform admin account" hint="Platform admins are not tied to a single organisation. Sign in as an organisation admin to view or switch that organisation's subscription." />}
           {data?.sub && (
             <div className="grid sm:grid-cols-3 gap-3">
               <StatCard label="Plan" value={currentPlan?.name || data.sub.plan_name || '—'} tone="lime" />
               <StatCard label="Vehicle limit" value={currentPlan?.max_vehicles ?? data.sub.max_vehicles ?? '—'} sub="vehicles allowed on this plan" tone="sun" />
-              <StatCard label="Status" value={data.sub.status || 'active'} sub={data.sub.current_period_end || data.sub.expires_at ? `until ${fmtDate(data.sub.current_period_end || data.sub.expires_at)}` : ''} tone="royal" />
+              <StatCard label="Status" value={data.sub.status || 'active'} sub={data.sub.current_period_end || data.sub.expires_at || data.sub.end_date ? `until ${fmtDate(data.sub.current_period_end || data.sub.expires_at || data.sub.end_date)}` : ''} tone="royal" />
             </div>
           )}
-          {!data?.sub && !data?.subErr && <EmptyState title="No subscription record" hint="Pick a plan below to get started." />}
+          {!noOrgPlatformAdmin && !data?.sub && !data?.subErr && <EmptyState title="No subscription record" hint="Pick a plan below to get started." />}
         </Card>
 
         <div>
@@ -926,7 +1015,7 @@ function Subscription({ say }) {
                   <p className="font-display font-black text-3xl mt-2">₹{Number(p.price_monthly).toLocaleString('en-IN')}<span className="text-sm font-bold text-ink/60">/mo</span></p>
                   <p className="text-sm font-bold mt-1">Up to {Number(p.max_vehicles) >= 1000 ? 'unlimited' : p.max_vehicles} vehicles</p>
                   {p.features && <p className="text-sm font-medium text-ink/75 mt-2 whitespace-pre-line">{Array.isArray(p.features) ? p.features.join('\n• ') : String(p.features)}</p>}
-                  <Button className="w-full mt-4" variant={isCurrent ? 'white' : 'primary'} disabled={isCurrent || busyId === p.id} onClick={() => upgrade(p)}>
+                  <Button className="w-full mt-4" variant={isCurrent ? 'white' : 'primary'} disabled={noOrgPlatformAdmin || isCurrent || busyId === p.id} onClick={() => upgrade(p)}>
                     {isCurrent ? 'Current plan' : busyId === p.id ? 'Switching…' : `Switch to ${p.name}`}
                   </Button>
                 </Card>
@@ -955,34 +1044,34 @@ function Subscription({ say }) {
           </Card>
         )}
       </div>
-    </LoadingOrError>
   )
 }
 
 /* ---------------- Organisations (platform admin) ---------------- */
 function Organisations({ say }) {
   const { data: orgs, err, loading, reload } = useLoad(async () => listOf((await api.get('/organisations/')).data))
+  if (loading) return loadingSkeleton
+  if (err) return <ErrorBox message={err} onRetry={reload} />
+  const list = orgs || []
   return (
-    <LoadingOrError loading={loading} err={err} reload={reload}>
-      <Card className="overflow-auto">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <SectionTitle sub="Platform-admin view across every organisation on SmartCommute 2.0.">🏢 Organisations ({orgs?.length ?? 0})</SectionTitle>
-          <Button variant="white" onClick={() => { reload(); say('Organisations refreshed') }}>↻ Refresh</Button>
-        </div>
-        {orgs?.length === 0
-          ? <EmptyState title="No organisations" hint="Organisations register via the public sign-up page." />
-          : <table className={tableCls}>
-            <thead><tr><th className={thCls}>Name</th><th className={thCls}>Type</th><th className={thCls}>City</th><th className={thCls}>Email</th><th className={thCls}>Phone</th></tr></thead>
-            <tbody>{orgs.map(o => (
-              <tr key={o.id} className={trCls}>
-                <td className={`${tdCls} font-bold`}>{o.name}</td>
-                <td className={tdCls}>{o.type || '—'}</td>
-                <td className={tdCls}>{o.city || '—'}</td>
-                <td className={tdCls}>{o.email || '—'}</td>
-                <td className={tdCls}>{o.phone || '—'}</td>
-              </tr>))}
-            </tbody></table>}
-      </Card>
-    </LoadingOrError>
+    <Card className="overflow-auto">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <SectionTitle sub="Platform-admin view across every organisation on SmartCommute 2.0.">🏢 Organisations ({list.length})</SectionTitle>
+        <Button variant="white" onClick={() => { reload(); say('Organisations refreshed') }}>↻ Refresh</Button>
+      </div>
+      {list.length === 0
+        ? <EmptyState title="No organisations" hint="Organisations register via the public sign-up page." />
+        : <table className={tableCls}>
+          <thead><tr><th className={thCls}>Name</th><th className={thCls}>Type</th><th className={thCls}>City</th><th className={thCls}>Email</th><th className={thCls}>Phone</th></tr></thead>
+          <tbody>{list.map(o => (
+            <tr key={o.id} className={trCls}>
+              <td className={`${tdCls} font-bold`}>{o.name}</td>
+              <td className={tdCls}>{o.type || '—'}</td>
+              <td className={tdCls}>{o.city || '—'}</td>
+              <td className={tdCls}>{o.email || '—'}</td>
+              <td className={tdCls}>{o.phone || '—'}</td>
+            </tr>))}
+          </tbody></table>}
+    </Card>
   )
 }
