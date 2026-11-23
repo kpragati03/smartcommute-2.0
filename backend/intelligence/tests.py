@@ -271,3 +271,31 @@ class EvaluateETAsTests(TestCase):
         pred.refresh_from_db()
         self.assertAlmostEqual(pred.actual_eta_minutes, 12.0, places=1)
         self.assertIsNotNone(pred.evaluated_at)
+
+
+class AdminAnalyticsTests(APITestCase):
+    def setUp(self):
+        self.org = Organisation.objects.create(name="Analytics Org")
+        self.admin = User.objects.create_user(email="anadmin@test.com", password="Password@1")
+        Membership.objects.create(user=self.admin, organisation=self.org, role="org_admin")
+        self.route, _ = make_route_fixture(self.org)
+        self.vehicle = Vehicle.objects.create(
+            organisation=self.org, registration_number="ANA-001", capacity=40,
+            current_route=self.route, passengers_onboard=20, status="active",
+        )
+        OccupancyRecord.objects.create(vehicle=self.vehicle, passengers_onboard=20, recorded_at=timezone.now())
+        r = self.client.post("/api/v1/auth/login/", {"email": "anadmin@test.com", "password": "Password@1"}, format="json")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {r.data['access']}")
+
+    def test_crowd_and_routes_analytics_return_occupancy_percent(self):
+        rc = self.client.get("/api/v1/analytics/crowd/")
+        self.assertEqual(rc.status_code, 200)
+        self.assertEqual(len(rc.data), 1)
+        self.assertAlmostEqual(rc.data[0]["avg_occupancy_percent"], 50.0, places=1)
+        self.assertAlmostEqual(rc.data[0]["avg_passengers"], 20.0, places=1)
+
+        rr = self.client.get("/api/v1/analytics/routes/")
+        self.assertEqual(rr.status_code, 200)
+        self.assertEqual(len(rr.data), 1)
+        self.assertAlmostEqual(rr.data[0]["avg_occupancy"], 50.0, places=1)
+        self.assertAlmostEqual(rr.data[0]["avg_occupancy_percent"], 50.0, places=1)

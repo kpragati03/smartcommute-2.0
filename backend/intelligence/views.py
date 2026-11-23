@@ -1,6 +1,6 @@
 import json
 import math
-from django.db.models import Avg, Count
+from django.db.models import Avg, Count, ExpressionWrapper, F, FloatField, Sum
 from django.db.models.functions import ExtractHour
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -64,11 +64,19 @@ class AnalyticsRoutesView(APIView):
         out = []
         for r in routes:
             trips = r.trips.all()
+            vehicles_on_r = Vehicle.objects.filter(current_route=r, capacity__gt=0)
+            avg_occ_pct = vehicles_on_r.aggregate(
+                a=Avg(ExpressionWrapper(F("passengers_onboard") * 100.0 / F("capacity"), output_field=FloatField()))
+            )["a"] or 0
+            pax_total = OccupancyRecord.objects.filter(vehicle__current_route=r).aggregate(
+                s=Sum("passengers_onboard")
+            )["s"] or 0
             out.append({
                 "route_id": r.id, "route_name": r.name, "trips": trips.count(),
                 "avg_delay_minutes": round(trips.aggregate(a=Avg("delay_minutes"))["a"] or 0, 1),
-                "avg_occupancy": round(Vehicle.objects.filter(current_route=r).aggregate(a=Avg("passengers_onboard"))["a"] or 0, 1),
-                "passengers": OccupancyRecord.objects.filter(vehicle__current_route=r).count(),
+                "avg_occupancy": round(avg_occ_pct, 1),
+                "avg_occupancy_percent": round(avg_occ_pct, 1),
+                "passengers": pax_total,
             })
         return Response(out)
 
@@ -79,13 +87,27 @@ class AnalyticsCrowdView(APIView):
     def get(self, request):
         if not is_org_admin(request.user):
             return Response({"detail": "org_admin only"}, status=403)
-        qs = OccupancyRecord.objects.annotate(hour=ExtractHour("recorded_at"))
+        qs = OccupancyRecord.objects.filter(vehicle__capacity__gt=0).annotate(
+            hour=ExtractHour("recorded_at"),
+            occ_pct=ExpressionWrapper(
+                F("passengers_onboard") * 100.0 / F("vehicle__capacity"),
+                output_field=FloatField(),
+            ),
+        )
         org_ids = user_org_ids(request.user)
         if org_ids is not None:
             qs = qs.filter(vehicle__organisation__in=org_ids)
-        rows = qs.values("hour").annotate(avg_passengers=Avg("passengers_onboard"), samples=Count("id")).order_by("hour")
-        return Response([{"hour": r["hour"], "avg_passengers": round(r["avg_passengers"] or 0, 1),
-                          "samples": r["samples"]} for r in rows])
+        rows = qs.values("hour").annotate(
+            avg_passengers=Avg("passengers_onboard"),
+            avg_occupancy_percent=Avg("occ_pct"),
+            samples=Count("id"),
+        ).order_by("hour")
+        return Response([{
+            "hour": r["hour"],
+            "avg_passengers": round(r["avg_passengers"] or 0, 1),
+            "avg_occupancy_percent": round(r["avg_occupancy_percent"] or 0, 1),
+            "samples": r["samples"],
+        } for r in rows])
 
 
 class AnalyticsETAAccuracyView(APIView):

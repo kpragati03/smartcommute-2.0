@@ -33,6 +33,19 @@ class AuthTests(APITestCase):
         self.assertEqual(r.status_code, 201)
         self.assertTrue(Membership.objects.filter(role="org_admin").exists())
 
+    def test_public_org_directory_and_commuter_register_with_org(self):
+        org = Organisation.objects.create(name="Dir Org", type="university", city="Mohali")
+        d = self.client.get("/api/v1/organisations/directory/")
+        self.assertEqual(d.status_code, 200)
+        self.assertEqual(d.data[0]["name"], "Dir Org")
+
+        r = self.client.post("/api/v1/auth/register/", {
+            "email": "commdir@test.com", "password": "Password@1",
+            "full_name": "Dir Commuter", "organisation": org.id,
+        }, format="json")
+        self.assertEqual(r.status_code, 201)
+        self.assertTrue(Membership.objects.filter(user__email="commdir@test.com", organisation=org, role="commuter").exists())
+
 
 class TenantIsolationTests(APITestCase):
     def setUp(self):

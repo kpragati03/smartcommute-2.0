@@ -21,6 +21,21 @@ class SubscriptionSerializer(serializers.ModelSerializer):
         fields = ["id", "organisation", "plan", "status", "start_date", "end_date"]
 
 
+class InvoiceSerializer(serializers.ModelSerializer):
+    plan_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Invoice
+        fields = ["id", "organisation", "subscription", "plan_name", "amount", "status", "created_at"]
+
+    def get_plan_name(self, obj):
+        if obj.plan_name:
+            return obj.plan_name
+        if obj.subscription and obj.subscription.plan:
+            return obj.subscription.plan.name
+        return None
+
+
 class PlanListView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -55,13 +70,15 @@ class SubscriptionUpgradeView(APIView):
         if not is_org_admin(request.user):
             return Response({"detail": "org_admin only"}, status=403)
         org = _user_org(request)
+        if org is None:
+            return Response({"detail": "No organisation"}, status=400)
         plan = SubscriptionPlan.objects.filter(pk=request.data.get("plan_id")).first()
         if plan is None:
             return Response({"detail": "Plan not found"}, status=404)
         sub, _ = Subscription.objects.update_or_create(
             organisation=org, defaults={"plan": plan, "status": "active"})
         invoice = Invoice.objects.create(organisation=org, subscription=sub,
-                                         amount=plan.price_monthly, status="pending")
+                                         plan_name=plan.name, amount=plan.price_monthly, status="pending")
         log_audit(actor=request.user, organisation=org,
                   action="subscription_upgraded", object_type="Subscription", object_id=sub.id,
                   detail=f"Subscription upgraded to plan '{plan.name}' (invoice {invoice.id})")
@@ -69,3 +86,16 @@ class SubscriptionUpgradeView(APIView):
         data["invoice_id"] = invoice.id
         data["invoice_status"] = invoice.status
         return Response(data)
+
+
+class SubscriptionInvoicesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if not is_org_admin(request.user):
+            return Response({"detail": "org_admin only"}, status=403)
+        org = _user_org(request)
+        if org is None:
+            return Response([])
+        qs = Invoice.objects.filter(organisation=org).select_related("subscription__plan").order_by("-created_at")
+        return Response(InvoiceSerializer(qs, many=True).data)

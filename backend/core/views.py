@@ -29,13 +29,24 @@ class RegisterView(APIView):
         password = request.data.get("password", "")
         full_name = request.data.get("full_name", "")
         phone = request.data.get("phone", "")
+        org_id = request.data.get("organisation")
         if not email or not password:
             return Response({"detail": "email and password are required"}, status=400)
         if len(password) < 8:
             return Response({"detail": "Password must be at least 8 characters"}, status=400)
         if User.objects.filter(email=email).exists():
             return Response({"detail": "Email already registered"}, status=400)
+        org = None
+        if org_id not in (None, ""):
+            try:
+                org = Organisation.objects.filter(pk=int(org_id)).first()
+            except (TypeError, ValueError):
+                org = None
+            if org is None:
+                return Response({"detail": "Organisation not found"}, status=400)
         user = User.objects.create_user(email=email, password=password, full_name=full_name, phone=phone)
+        if org is not None:
+            Membership.objects.get_or_create(user=user, organisation=org, defaults={"role": "commuter"})
         return Response(UserSerializer(user).data, status=201)
 
 
@@ -113,6 +124,15 @@ class OrganisationListView(APIView):
             return Response({"detail": "Platform admin only"}, status=403)
         orgs = Organisation.objects.all()
         return Response(OrganisationSerializer(orgs, many=True).data)
+
+
+class OrganisationDirectoryView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        orgs = Organisation.objects.all().values("id", "name", "type", "city")
+        return Response(list(orgs))
 
 
 class PasswordResetView(APIView):

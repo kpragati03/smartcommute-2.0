@@ -1,7 +1,8 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from core.views import (RegisterView, LoginView, RefreshView, MeView, OrganisationRegisterView,
-                        OrganisationListView, PasswordResetView, PasswordResetConfirmView)
+                        OrganisationListView, OrganisationDirectoryView, PasswordResetView,
+                        PasswordResetConfirmView)
 from fleet.views import (RouteViewSet, StopViewSet, VehicleViewSet, DriverViewSet,
                          ScheduleViewSet, TripViewSet, DeviceViewSet, TelemetryView,
                          DriverMyTripView, DriverTripActionView, DriverHistoryView)
@@ -12,7 +13,7 @@ from commuter.views import (FavouriteRouteView, FavouriteStopView, SavedJourneyV
                             ComplaintView, ComplaintDetailView, FeedbackView, IncidentView,
                             JourneyPlanView)
 from notifications.views import NotificationListView, NotificationReadView, NotificationReadAllView
-from saas.views import PlanListView, SubscriptionView, SubscriptionUpgradeView
+from saas.views import PlanListView, SubscriptionView, SubscriptionUpgradeView, SubscriptionInvoicesView
 
 router = DefaultRouter()
 router.register("routes", RouteViewSet, basename="route")
@@ -33,6 +34,7 @@ urlpatterns = [
     path("auth/password-reset/", PasswordResetView.as_view()),
     path("auth/password-reset/confirm/", PasswordResetConfirmView.as_view()),
     path("organisations/register/", OrganisationRegisterView.as_view()),
+    path("organisations/directory/", OrganisationDirectoryView.as_view()),
     path("organisations/", OrganisationListView.as_view()),
     path("live/vehicles/", LiveVehiclesView.as_view()),
     path("live/eta/", LiveETAView.as_view()),
@@ -61,6 +63,7 @@ urlpatterns = [
     path("plans/", PlanListView.as_view()),
     path("subscription/", SubscriptionView.as_view()),
     path("subscription/upgrade/", SubscriptionUpgradeView.as_view()),
+    path("subscription/invoices/", SubscriptionInvoicesView.as_view()),
 ]
 
 from intelligence.views import (AnalyticsOverviewView, AnalyticsRoutesView,
