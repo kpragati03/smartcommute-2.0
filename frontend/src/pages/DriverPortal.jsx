@@ -22,6 +22,7 @@ export default function DriverPortal() {
   const load = useCallback(async () => {
     const [trip, hist] = await Promise.allSettled([api.get('/driver/my-trip/'), api.get('/driver/history/')])
     if (trip.status === 'fulfilled') { setData(trip.value.data); setErr('') }
+    else if (trip.reason?.response?.status === 404) { setData(null); setErr('') }
     else setErr(errMsg(trip.reason))
     if (hist.status === 'fulfilled') setHistory(listOf(hist.value.data))
     setLoading(false)
@@ -34,10 +35,10 @@ export default function DriverPortal() {
     return [...s].sort((a, b) => (a.order || 0) - (b.order || 0))
   }, [data, trip])
   const progress = data?.progress || trip?.progress || {}
-  const distanceCovered = Number(progress.distance_covered_km ?? trip?.distance_covered_km ?? data?.distance_covered_km ?? 0)
-  const totalDistance = Number(progress.total_distance_km ?? trip?.total_distance_km ?? (stops.length ? stops[stops.length - 1].distance_from_start_km : 0) ?? 0)
+  const distanceCovered = Number(progress.distance_covered_km ?? trip?.distance_covered_km ?? data?.distance_covered_km ?? data?.vehicle_distance_covered_km ?? 0)
+  const totalDistance = Number(progress.total_distance_km ?? trip?.total_distance_km ?? data?.total_distance_km ?? (stops.length ? stops[stops.length - 1].distance_from_start_km : 0) ?? 0)
   const onboard = progress.passengers_onboard ?? trip?.passengers_onboard ?? data?.passengers_onboard
-  const capacity = trip?.vehicle_capacity ?? trip?.capacity ?? progress.capacity ?? null
+  const capacity = trip?.vehicle_capacity ?? trip?.capacity ?? data?.vehicle_capacity ?? progress.capacity ?? null
 
   useEffect(() => { if (onboard != null) setPax(Number(onboard) || 0) }, [onboard])
 

@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import api, { errMsg } from '../services/api'
+import api, { errMsg, listOf } from '../services/api'
 import { useAuth } from '../context/AuthContext'
 import { Button, Card, Input, Select, Badge } from '../components/ui'
 function Shell({ title, sub, children }) {
@@ -30,17 +30,33 @@ export function Login() {
   </Shell>
 }
 export function Register() {
-  const [f, setF] = useState({ full_name: '', email: '', phone: '', password: '' })
+  const [f, setF] = useState({ full_name: '', email: '', phone: '', password: '', organisation: '' })
+  const [orgs, setOrgs] = useState([])
   const [err, setErr] = useState(''); const [busy, setBusy] = useState(false)
   const nav = useNavigate(); const set = (k) => (e) => setF({ ...f, [k]: e.target.value })
+  useEffect(() => {
+    api.get('/organisations/directory/').then(r => setOrgs(listOf(r.data))).catch(() => {})
+  }, [])
   const submit = async (e) => { e.preventDefault(); setBusy(true); setErr('')
-    try { await api.post('/auth/register/', { email: f.email, password: f.password, full_name: f.full_name, phone: f.phone || undefined }); nav('/login') }
-    catch (ex) { setErr(errMsg(ex)) } finally { setBusy(false) } }
+    try {
+      await api.post('/auth/register/', {
+        email: f.email, password: f.password, full_name: f.full_name,
+        phone: f.phone || undefined,
+        ...(f.organisation ? { organisation: Number(f.organisation) } : {}),
+      })
+      nav('/login')
+    } catch (ex) { setErr(errMsg(ex)) } finally { setBusy(false) } }
   return <Shell title="Create your account" sub="For commuters — students, staff and riders.">
     <form onSubmit={submit} className="grid gap-3">
       <Input label="Full name" required value={f.full_name} onChange={set('full_name')} autoComplete="name" />
       <Input label="Email" type="email" required value={f.email} onChange={set('email')} autoComplete="email" />
       <Input label="Phone (optional)" value={f.phone} onChange={set('phone')} autoComplete="tel" />
+      {orgs.length > 0 && (
+        <Select label="Organisation (for commuters)" value={f.organisation} onChange={set('organisation')}>
+          <option value="">None / Driver to be linked by admin…</option>
+          {orgs.map(o => <option key={o.id} value={o.id}>{o.name}{o.city ? ` (${o.city})` : ''}</option>)}
+        </Select>
+      )}
       <Input label="Password" type="password" required value={f.password} onChange={set('password')} autoComplete="new-password" />
       {err && <p className="text-sm font-bold text-red-700 bg-red-50 border-2 border-ink rounded-xl px-3 py-2">{err}</p>}
       <Button type="submit" disabled={busy} className="w-full">{busy ? 'Creating…' : 'Create account →'}</Button>

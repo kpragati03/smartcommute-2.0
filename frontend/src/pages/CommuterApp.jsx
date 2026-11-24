@@ -44,12 +44,12 @@ export default function CommuterApp() {
   }
   const toggleFavRoute = async (routeId) => {
     const ex = favRoutes.find(f => f.route === routeId)
-    try { if (ex) await api.delete(`/favourites/routes/${ex.id}/`); else await api.post('/favourites/routes/', { route: routeId }); say(ex ? 'Route removed from favourites' : '⭐ Route favourited'); load() }
+    try { if (ex) await api.delete(`/favourites/routes/?route=${routeId}`); else await api.post('/favourites/routes/', { route: routeId }); say(ex ? 'Route removed from favourites' : '⭐ Route favourited'); load() }
     catch (e) { say(errMsg(e)) }
   }
   const toggleFavStop = async (stopId) => {
     const ex = favStops.find(f => f.stop === stopId)
-    try { if (ex) await api.delete(`/favourites/stops/${ex.id}/`); else await api.post('/favourites/stops/', { stop: stopId }); say(ex ? 'Stop removed from favourites' : '⭐ Stop favourited'); load() }
+    try { if (ex) await api.delete(`/favourites/stops/?stop=${stopId}`); else await api.post('/favourites/stops/', { stop: stopId }); say(ex ? 'Stop removed from favourites' : '⭐ Stop favourited'); load() }
     catch (e) { say(errMsg(e)) }
   }
   const saveJourney = async () => {
@@ -57,7 +57,7 @@ export default function CommuterApp() {
     try { await api.post('/journeys/saved/', { source_stop: Number(fromStop), destination_stop: Number(toStop), label: `${stopName(Number(fromStop))} → ${stopName(Number(toStop))}` }); say('Journey saved ✓'); load() }
     catch (e) { say(errMsg(e)) }
   }
-  const delSaved = async (id) => { try { await api.delete(`/journeys/saved/${id}/`); say('Saved journey removed'); load() } catch (e) { say(errMsg(e)) } }
+  const delSaved = async (id) => { try { await api.delete(`/journeys/saved/?id=${id}`); say('Saved journey removed'); load() } catch (e) { say(errMsg(e)) } }
   if (loading) return <main className="max-w-7xl mx-auto px-4 py-8 grid gap-4"><Skeleton className="h-40" /><Skeleton className="h-64" /><Skeleton className="h-40" /></main>
   return <main className="max-w-7xl mx-auto px-4 py-6 grid gap-5">
     <div className="flex flex-wrap items-center gap-3 justify-between">
